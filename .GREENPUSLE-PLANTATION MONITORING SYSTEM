@@ -1,0 +1,587 @@
+import csv
+import json
+import os
+import random
+import sqlite3
+from datetime import date, datetime, timedelta
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+APP_TITLE = "GreenPulse - Plantation & Forestry Tracker"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
+CONFIG_PATH = os.path.join(BASE_DIR, "greenpulse_config.json")
+DB_PATH = os.path.join(BASE_DIR, "greenpulse.db")
+
+DEFAULT_SETTINGS = {
+    "cost_per_liter": 0.40,
+    "survival_threshold": 80.0,
+    "daily_water_limit": 450.0,
+    "weekly_water_limit": 3000.0,
+    "monthly_water_limit": 11500.0,
+}
+
+PLANTATION_ZONES = [
+    ("Plot-A1", "Neem", 60, 120.0),
+    ("Plot-B2", "Banyan", 45, 145.0),
+    ("Plot-C3", "Sal", 70, 110.0),
+    ("Plot-D4", "Bamboo", 85, 90.0),
+]
+
+class LocalStorage:
+    """Manages SQLite persistence and JSON configuration for plantation logs."""
+
+    def __init__(self, db_file=DB_PATH, cfg_file=CONFIG_PATH):
+        self.db_file = db_file
+        self.cfg_file = cfg_file
+        self._init_db()
+        self._init_config()
+
+    def _connect(self):
+        return sqlite3.connect(self.db_file)
+
+    def _init_db(self):
+        with self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS plantation_entries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    entry_date TEXT NOT NULL,
+                    plot_code TEXT NOT NULL,
+                    tree_type TEXT NOT NULL,
+                    planted INTEGER NOT NULL,
+                    alive INTEGER NOT NULL,
+                    water_liters REAL NOT NULL,
+                    entry_mode TEXT NOT NULL,
+                    logged_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.commit()
+
+    def _init_config(self):
+        if not os.path.exists(self.cfg_file):
+            self.save_settings(DEFAULT_SETTINGS)
+
+    def load_settings(self):
+        try:
+            with open(self.cfg_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            merged = dict(DEFAULT_SETTINGS)
+            for k in DEFAULT_SETTINGS:
+                if k in data:
+                    merged[k] = float(data[k])
+            return merged
+        except (OSError, ValueError, TypeError):
+            return dict(DEFAULT_SETTINGS)
+
+    def save_settings(self, settings):
+        with open(self.cfg_file, "w", encoding="utf-8") as f:
+            json.dump(settings, f, indent=2)
+
+    def insert_entry(self, entry_date, plot_code, tree_type, planted, alive, water_liters, entry_mode):
+        now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO plantation_entries
+                (entry_date, plot_code, tree_type, planted, alive, water_liters, entry_mode, logged_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (entry_date, plot_code, tree_type, planted, alive, water_liters, entry_mode, now_ts),
+            )
+            conn.commit()
+
+    def insert_many_entries(self, rows):
+        if not rows:
+            return
+        now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        payload = [(*r, now_ts) for r in rows]
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO plantation_entries
+                (entry_date, plot_code, tree_type, planted, alive, water_liters, entry_mode, logged_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                payload,
+            )
+            conn.commit()
+
+    def fetch_entries(self):
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            cur = conn.execute(
+                """
+                SELECT id, entry_date, plot_code, tree_type, planted, alive, water_liters, entry_mode
+                FROM plantation_entries
+                ORDER BY entry_date DESC, id DESC
+                """
+            )
+            rows = cur.fetchall()
+
+        records = []
+        for r in rows:
+            planted = int(r["planted"])
+            alive = int(r["alive"])
+            rate = round((alive / planted) * 100.0, 2) if planted > 0 else 0.0
+            records.append(
+                {
+                    "id": int(r["id"]),
+                    "entry_date": r["entry_date"],
+                    "plot_code": r["plot_code"],
+                    "tree_type": r["tree_type"],
+                    "planted": planted,
+                    "alive": alive,
+                    "water_liters": float(r["water_liters"]),
+                    "survival_rate": rate,
+                    "entry_mode": r["entry_mode"],
+                }
+            )
+        return records
+
+    def delete_entry(self, entry_id):
+        with self._connect() as conn:
+            conn.execute("DELETE FROM plantation_entries WHERE id = ?", (entry_id,))
+            conn.commit()
+
+    def clear_entries(self):
+        with self._connect() as conn:
+            conn.execute("DELETE FROM plantation_entries")
+            conn.commit()
+
+def compute_period_summary(records, period_type):
+    grouped = {}
+    for rec in records:
+        dt = date.fromisoformat(rec["entry_date"])
+        if period_type == "Daily":
+            key = rec["entry_date"]
+        elif period_type == "Weekly":
+            yr, wk, _ = dt.isocalendar()
+            key = f"{yr}-W{wk:02d}"
+        else:
+            key = dt.strftime("%Y-%m")
+
+        if key not in grouped:
+            grouped[key] = {"planted": 0, "alive": 0, "water": 0.0}
+        grouped[key]["planted"] += rec["planted"]
+        grouped[key]["alive"] += rec["alive"]
+        grouped[key]["water"] = round(grouped[key]["water"] + rec["water_liters"], 2)
+
+    for key, stats in grouped.items():
+        stats["survival"] = round((stats["alive"] / stats["planted"]) * 100.0, 1) if stats["planted"] else 0.0
+    return dict(sorted(grouped.items()))
+
+def find_threshold_warnings(records, settings):
+    warnings = []
+    daily = compute_period_summary(records, "Daily")
+    weekly = compute_period_summary(records, "Weekly")
+    monthly = compute_period_summary(records, "Monthly")
+
+    for period, s in daily.items():
+        if s["water"] > settings["daily_water_limit"]:
+            warnings.append(f"Daily Water Limit Crossed ({period}): {s['water']:.1f} L > {settings['daily_water_limit']:.1f} L")
+        if s["survival"] < settings["survival_threshold"]:
+            warnings.append(f"Survival Below Target ({period}): {s['survival']:.1f}% < {settings['survival_threshold']:.1f}%")
+
+    for period, s in weekly.items():
+        if s["water"] > settings["weekly_water_limit"]:
+            warnings.append(f"Weekly Water Limit Crossed ({period}): {s['water']:.1f} L > {settings['weekly_water_limit']:.1f} L")
+
+    for period, s in monthly.items():
+        if s["water"] > settings["monthly_water_limit"]:
+            warnings.append(f"Monthly Water Limit Crossed ({period}): {s['water']:.1f} L > {settings['monthly_water_limit']:.1f} L")
+
+    return warnings
+
+def create_simulated_records(num_days):
+    out = []
+    today = date.today()
+    for step in range(num_days - 1, -1, -1):
+        d_str = (today - timedelta(days=step)).isoformat()
+        for plot, tree, planted, avg_water in PLANTATION_ZONES:
+            alive = random.randint(int(planted * 0.75), planted)
+            water = round(random.uniform(avg_water * 0.8, avg_water * 1.3), 2)
+            out.append((d_str, plot, tree, planted, alive, water, "Simulated"))
+    return out
+
+class GreenPulseApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title(APP_TITLE)
+        self.root.geometry("980x640")
+        self.root.configure(bg="#eceff1")
+
+        self.storage = LocalStorage()
+        self.settings = self.storage.load_settings()
+
+        self.top_bar = tk.Frame(self.root, bg="#263238", padx=16, pady=10)
+        self.top_bar.pack(fill="x")
+        tk.Label(self.top_bar, text=APP_TITLE, font=("Arial", 13, "bold"), fg="#ffffff", bg="#263238").pack(side="left")
+
+        nav_buttons = [
+            ("Home", self.show_home),
+            ("Log Entry", self.show_entry_screen),
+            ("Simulate", self.show_simulate_screen),
+            ("Cost Calc", self.show_cost_screen),
+            ("Reports", self.show_reports_screen),
+            ("Thresholds", self.show_thresholds_screen),
+            ("Records", self.show_records_screen),
+        ]
+        for label, handler in nav_buttons:
+            tk.Button(
+                self.top_bar, text=label, bg="#37474f", fg="#ffffff",
+                font=("Arial", 9, "bold"), relief="flat", padx=8, pady=4, command=handler
+            ).pack(side="right", padx=3)
+
+        self.main_area = tk.Frame(self.root, bg="#eceff1", padx=18, pady=14)
+        self.main_area.pack(fill="both", expand=True)
+        self.show_home()
+
+    def clear_main(self):
+        for w in self.main_area.winfo_children():
+            w.destroy()
+
+    def show_home(self):
+        self.clear_main()
+        records = self.storage.fetch_entries()
+        warnings = find_threshold_warnings(records, self.settings)
+
+        planted_sum = sum(r["planted"] for r in records)
+        alive_sum = sum(r["alive"] for r in records)
+        water_sum = sum(r["water_liters"] for r in records)
+        surv_avg = round((alive_sum / planted_sum) * 100.0, 1) if planted_sum else 0.0
+
+        summary_box = tk.Frame(self.main_area, bg="#ffffff", bd=1, relief="solid", padx=16, pady=12)
+        summary_box.pack(fill="x", pady=(0, 12))
+
+        metrics = [
+            f"Total Saplings: {alive_sum}/{planted_sum} ({surv_avg}%)",
+            f"Total Water: {water_sum:.1f} L",
+            f"Est. Cost: Rs. {water_sum * self.settings['cost_per_liter']:.2f}",
+            f"Warnings: {len(warnings)}",
+        ]
+        for m in metrics:
+            tk.Label(summary_box, text=m, font=("Arial", 10, "bold"), bg="#ffffff", fg="#263238").pack(side="left", padx=(0, 24))
+
+        list_box = tk.LabelFrame(self.main_area, text=" Recent Plantation Logs ", font=("Arial", 10, "bold"), bg="#ffffff", padx=12, pady=10)
+        list_box.pack(fill="both", expand=True)
+
+        cols = ("date", "plot", "tree", "planted", "alive", "survival", "water", "mode")
+        tv = ttk.Treeview(list_box, columns=cols, show="headings", height=15)
+        for c, h in [
+            ("date", "Date"), ("plot", "Plot"), ("tree", "Species"), ("planted", "Planted"),
+            ("alive", "Alive"), ("survival", "Survival %"), ("water", "Water (L)"), ("mode", "Mode")
+        ]:
+            tv.heading(c, text=h)
+            tv.column(c, anchor="center", width=105)
+        tv.pack(fill="both", expand=True)
+
+        for r in records[:20]:
+            tv.insert("", "end", values=(
+                r["entry_date"], r["plot_code"], r["tree_type"], r["planted"],
+                r["alive"], f"{r['survival_rate']:.1f}%", f"{r['water_liters']:.1f}", r["entry_mode"]
+            ))
+
+    def show_entry_screen(self):
+        self.clear_main()
+        card = tk.LabelFrame(self.main_area, text=" Add Plantation Observation ", font=("Arial", 11, "bold"), bg="#ffffff", padx=20, pady=16)
+        card.pack(fill="x")
+
+        tk.Label(card, text="Plot Code:", bg="#ffffff").grid(row=0, column=0, sticky="w", pady=6)
+        e_plot = tk.Entry(card, width=20)
+        e_plot.insert(0, "Plot-A1")
+        e_plot.grid(row=0, column=1, padx=8, pady=6)
+
+        tk.Label(card, text="Tree Species:", bg="#ffffff").grid(row=0, column=2, sticky="w", pady=6)
+        e_tree = tk.Entry(card, width=22)
+        e_tree.insert(0, "Neem")
+        e_tree.grid(row=0, column=3, padx=8, pady=6)
+
+        tk.Label(card, text="Saplings Planted:", bg="#ffffff").grid(row=1, column=0, sticky="w", pady=6)
+        e_planted = tk.Entry(card, width=14)
+        e_planted.insert(0, "80")
+        e_planted.grid(row=1, column=1, sticky="w", padx=8, pady=6)
+
+        tk.Label(card, text="Saplings Alive:", bg="#ffffff").grid(row=1, column=2, sticky="w", pady=6)
+        e_alive = tk.Entry(card, width=14)
+        e_alive.insert(0, "72")
+        e_alive.grid(row=1, column=3, sticky="w", padx=8, pady=6)
+
+        tk.Label(card, text="Water Used (Liters):", bg="#ffffff").grid(row=2, column=0, sticky="w", pady=6)
+        e_water = tk.Entry(card, width=14)
+        e_water.insert(0, "180")
+        e_water.grid(row=2, column=1, sticky="w", padx=8, pady=6)
+
+        status_lbl = tk.Label(self.main_area, text="", font=("Arial", 10, "bold"), bg="#eceff1", fg="#1b5e20")
+        status_lbl.pack(anchor="w", pady=10)
+
+        def on_save():
+            try:
+                plot_code = e_plot.get().strip() or "Plot-General"
+                tree_type = e_tree.get().strip() or "Mixed"
+                planted = int(e_planted.get())
+                alive = int(e_alive.get())
+                water = float(e_water.get())
+                if planted <= 0 or alive < 0 or alive > planted or water < 0:
+                    raise ValueError
+                self.storage.insert_entry(date.today().isoformat(), plot_code, tree_type, planted, alive, water, "Manual")
+                pct = round((alive / planted) * 100.0, 1)
+                status_lbl.config(text=f"Saved {plot_code} ({tree_type}) -> Survival: {pct}%, Water: {water:.1f} L")
+            except ValueError:
+                messagebox.showerror("Input Error", "Enter valid numbers: Planted > 0, 0 <= Alive <= Planted, Water >= 0.")
+            except sqlite3.Error as err:
+                messagebox.showerror("Database Error", str(err))
+
+        tk.Button(card, text="Save Observation", bg="#2e7d32", fg="#ffffff", font=("Arial", 10, "bold"), command=on_save).grid(row=2, column=3, sticky="e", padx=8, pady=6)
+
+    def show_simulate_screen(self):
+        self.clear_main()
+        bar = tk.Frame(self.main_area, bg="#ffffff", bd=1, relief="solid", padx=14, pady=10)
+        bar.pack(fill="x")
+
+        tk.Label(bar, text="Days to Simulate (1-90):", font=("Arial", 10, "bold"), bg="#ffffff").pack(side="left")
+        e_days = tk.Entry(bar, width=8)
+        e_days.insert(0, "7")
+        e_days.pack(side="left", padx=8)
+
+        log_box = tk.Text(self.main_area, height=20, font=("Consolas", 9.5), bg="#ffffff", padx=12, pady=10)
+        log_box.pack(fill="both", expand=True, pady=(12, 0))
+
+        def on_sim():
+            try:
+                days = int(e_days.get())
+                if days < 1 or days > 90:
+                    raise ValueError
+                rows = create_simulated_records(days)
+                self.storage.insert_many_entries(rows)
+                log_box.delete("1.0", "end")
+                log_box.insert("1.0", f"Generated and stored {len(rows)} records for {days} day(s).\n" + "-" * 68 + "\n")
+                for d_str, plot, tree, planted, alive, water, _ in rows[-20:]:
+                    pct = round((alive / planted) * 100.0, 1)
+                    log_box.insert("end", f"{d_str} | {plot:<8} | {tree:<8} | {alive:>2}/{planted:<2} ({pct:>5.1f}%) | {water:>6.1f} L\n")
+            except ValueError:
+                messagebox.showerror("Invalid Input", "Days must be an integer between 1 and 90.")
+            except sqlite3.Error as err:
+                messagebox.showerror("Database Error", str(err))
+
+        tk.Button(bar, text="Generate Records", bg="#1565c0", fg="#ffffff", font=("Arial", 9, "bold"), command=on_sim).pack(side="left", padx=6)
+
+    def show_cost_screen(self):
+        self.clear_main()
+        records = self.storage.fetch_entries()
+        total_water = round(sum(r["water_liters"] for r in records), 2)
+
+        box = tk.LabelFrame(self.main_area, text=" Irrigation Cost Estimator ", font=("Arial", 11, "bold"), bg="#ffffff", padx=18, pady=16)
+        box.pack(fill="x")
+
+        tk.Label(box, text=f"Recorded Water in DB: {total_water:.2f} L", font=("Arial", 10, "bold"), bg="#ffffff").grid(row=0, column=0, columnspan=2, sticky="w", pady=4)
+        tk.Label(box, text="Rate per Liter (Rs.):", bg="#ffffff").grid(row=1, column=0, sticky="w", pady=6)
+        e_rate = tk.Entry(box, width=12)
+        e_rate.insert(0, str(self.settings["cost_per_liter"]))
+        e_rate.grid(row=1, column=1, padx=8, pady=6)
+
+        tk.Label(box, text="Custom Liters:", bg="#ffffff").grid(row=2, column=0, sticky="w", pady=6)
+        e_liters = tk.Entry(box, width=12)
+        e_liters.insert(0, str(total_water))
+        e_liters.grid(row=2, column=1, padx=8, pady=6)
+
+        res_lbl = tk.Label(self.main_area, text="", font=("Arial", 11, "bold"), bg="#ffffff", fg="#0d47a1", bd=1, relief="solid", padx=18, pady=14, justify="left", anchor="w")
+        res_lbl.pack(fill="x", pady=(12, 0))
+
+        def on_calc():
+            try:
+                rate = float(e_rate.get())
+                liters = float(e_liters.get())
+                if rate < 0 or liters < 0:
+                    raise ValueError
+                self.settings["cost_per_liter"] = rate
+                self.storage.save_settings(self.settings)
+                cost = round(rate * liters, 2)
+                res_lbl.config(text=f"Volume: {liters:.2f} L\nRate: Rs. {rate:.2f}/L\nEstimated Cost: Rs. {cost:.2f}")
+            except ValueError:
+                messagebox.showerror("Input Error", "Rate and volume must be non-negative numbers.")
+
+        tk.Button(box, text="Calculate & Save", bg="#0277bd", fg="#ffffff", font=("Arial", 9, "bold"), command=on_calc).grid(row=2, column=2, padx=10)
+        on_calc()
+
+    def show_reports_screen(self):
+        self.clear_main()
+        records = self.storage.fetch_entries()
+        period_var = tk.StringVar(value="Daily")
+
+        ctrl = tk.Frame(self.main_area, bg="#ffffff", bd=1, relief="solid", padx=14, pady=8)
+        ctrl.pack(fill="x")
+        tk.Label(ctrl, text="View By:", font=("Arial", 9, "bold"), bg="#ffffff").pack(side="left")
+
+        nb = ttk.Notebook(self.main_area)
+        nb.pack(fill="both", expand=True, pady=(10, 0))
+        t_table = tk.Frame(nb, bg="#ffffff", padx=10, pady=10)
+        t_chart = tk.Frame(nb, bg="#ffffff", padx=10, pady=10)
+        nb.add(t_table, text="Table")
+        nb.add(t_chart, text="Bar Chart")
+
+        tv = ttk.Treeview(t_table, columns=("period", "planted", "alive", "survival", "water", "status"), show="headings")
+        for c, h in [("period", "Period"), ("planted", "Planted"), ("alive", "Alive"), ("survival", "Survival %"), ("water", "Water (L)"), ("status", "Status")]:
+            tv.heading(c, text=h)
+            tv.column(c, anchor="center", width=110)
+        tv.pack(fill="both", expand=True)
+
+        canvas = tk.Canvas(t_chart, bg="#fafafa")
+        canvas.pack(fill="both", expand=True)
+
+        def render_view():
+            p_type = period_var.get()
+            summary = compute_period_summary(records, p_type)
+            limit_map = {
+                "Daily": self.settings["daily_water_limit"],
+                "Weekly": self.settings["weekly_water_limit"],
+                "Monthly": self.settings["monthly_water_limit"],
+            }
+            w_lim = limit_map[p_type]
+
+            for row in tv.get_children():
+                tv.delete(row)
+            for k, s in summary.items():
+                flag = "WARNING" if (s["water"] > w_lim or s["survival"] < self.settings["survival_threshold"]) else "OK"
+                tv.insert("", "end", values=(k, s["planted"], s["alive"], f"{s['survival']:.1f}%", f"{s['water']:.1f}", flag))
+
+            canvas.delete("all")
+            recent = list(summary.items())[-10:]
+            if not recent:
+                return
+            canvas.update_idletasks()
+            w = max(canvas.winfo_width(), 560)
+            h = max(canvas.winfo_height(), 280)
+            top_val = max(max(v["water"] for _, v in recent), w_lim, 1.0)
+            px, py = 45, 35
+            step = (w - 2 * px) / len(recent)
+            for idx, (lbl, s) in enumerate(recent):
+                val = s["water"]
+                x0 = px + idx * step + 8
+                x1 = px + (idx + 1) * step - 8
+                bh = (val / top_val) * (h - 2 * py)
+                y0, y1 = h - py - bh, h - py
+                color = "#d32f2f" if val > w_lim else "#388e3c"
+                canvas.create_rectangle(x0, y0, x1, y1, fill=color, outline="")
+                canvas.create_text((x0 + x1) / 2, y1 + 12, text=lbl[-5:], font=("Arial", 8))
+                canvas.create_text((x0 + x1) / 2, y0 - 8, text=f"{val:.0f}", font=("Arial", 8, "bold"))
+            lim_y = h - py - (w_lim / top_val) * (h - 2 * py)
+            canvas.create_line(px, lim_y, w - px, lim_y, fill="#c62828", dash=(4, 2), width=2)
+
+        for opt in ("Daily", "Weekly", "Monthly"):
+            ttk.Radiobutton(ctrl, text=opt, variable=period_var, value=opt, command=render_view).pack(side="left", padx=8)
+        render_view()
+
+    def show_thresholds_screen(self):
+        self.clear_main()
+        box = tk.LabelFrame(self.main_area, text=" Threshold Settings ", font=("Arial", 11, "bold"), bg="#ffffff", padx=18, pady=14)
+        box.pack(fill="x")
+
+        items = [
+            ("Min Survival (%):", "survival_threshold"),
+            ("Daily Water Limit (L):", "daily_water_limit"),
+            ("Weekly Water Limit (L):", "weekly_water_limit"),
+            ("Monthly Water Limit (L):", "monthly_water_limit"),
+        ]
+        entries = {}
+        for i, (lbl, key) in enumerate(items):
+            tk.Label(box, text=lbl, bg="#ffffff").grid(row=i, column=0, sticky="w", pady=4)
+            ent = tk.Entry(box, width=12)
+            ent.insert(0, str(self.settings[key]))
+            ent.grid(row=i, column=1, padx=8, pady=4)
+            entries[key] = ent
+
+        warn_text = tk.Text(self.main_area, height=11, font=("Consolas", 9.5), bg="#ffffff", padx=12, pady=10)
+        warn_text.pack(fill="both", expand=True, pady=(12, 0))
+
+        def on_apply():
+            try:
+                updated = dict(self.settings)
+                for k, w in entries.items():
+                    updated[k] = float(w.get())
+                if updated["survival_threshold"] <= 0 or updated["survival_threshold"] > 100:
+                    raise ValueError
+                if min(updated["daily_water_limit"], updated["weekly_water_limit"], updated["monthly_water_limit"]) <= 0:
+                    raise ValueError
+                self.settings = updated
+                self.storage.save_settings(self.settings)
+                warns = find_threshold_warnings(self.storage.fetch_entries(), self.settings)
+                warn_text.delete("1.0", "end")
+                if warns:
+                    warn_text.insert("1.0", "WARNINGS DETECTED:\n\n" + "\n".join(warns))
+                else:
+                    warn_text.insert("1.0", "All records are within configured thresholds.")
+            except ValueError:
+                messagebox.showerror("Validation Error", "Survival % must be (0-100] and water limits must be > 0.")
+
+        tk.Button(box, text="Save & Check", bg="#ef6c00", fg="#ffffff", font=("Arial", 9, "bold"), command=on_apply).grid(row=3, column=2, padx=12)
+        on_apply()
+
+    def show_records_screen(self):
+        self.clear_main()
+        bar = tk.Frame(self.main_area, bg="#ffffff", bd=1, relief="solid", padx=14, pady=10)
+        bar.pack(fill="x")
+        lbl_info = tk.Label(bar, text="", font=("Arial", 10, "bold"), bg="#ffffff")
+        lbl_info.pack(side="left")
+
+        wrap = tk.Frame(self.main_area, bg="#ffffff", bd=1, relief="solid", padx=10, pady=10)
+        wrap.pack(fill="both", expand=True, pady=(10, 0))
+
+        cols = ("id", "date", "plot", "tree", "planted", "alive", "survival", "water", "mode")
+        tv = ttk.Treeview(wrap, columns=cols, show="headings", height=14)
+        for c, h in [
+            ("id", "ID"), ("date", "Date"), ("plot", "Plot"), ("tree", "Species"),
+            ("planted", "Planted"), ("alive", "Alive"), ("survival", "Survival %"), ("water", "Water (L)"), ("mode", "Mode")
+        ]:
+            tv.heading(c, text=h)
+            tv.column(c, anchor="center", width=95)
+        tv.pack(fill="both", expand=True)
+
+        def refresh_list():
+            for row in tv.get_children():
+                tv.delete(row)
+            recs = self.storage.fetch_entries()
+            for r in recs:
+                tv.insert("", "end", iid=str(r["id"]), values=(
+                    r["id"], r["entry_date"], r["plot_code"], r["tree_type"],
+                    r["planted"], r["alive"], f"{r['survival_rate']:.1f}%", f"{r['water_liters']:.1f}", r["entry_mode"]
+                ))
+            lbl_info.config(text=f"Total Stored Entries: {len(recs)}")
+
+        def on_delete():
+            sel = tv.selection()
+            if not sel:
+                messagebox.showwarning("No Selection", "Select a row first.")
+                return
+            rec_id = int(sel[0])
+            if messagebox.askyesno("Confirm", f"Delete record ID {rec_id}?"):
+                self.storage.delete_entry(rec_id)
+                refresh_list()
+
+        def on_clear():
+            if messagebox.askyesno("Confirm", "Delete all saved records?"):
+                self.storage.clear_entries()
+                refresh_list()
+
+        def on_export():
+            recs = self.storage.fetch_entries()
+            if not recs:
+                messagebox.showinfo("Empty", "No records to export.")
+                return
+            path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV Files", "*.csv")], initialfile="plantation_export.csv")
+            if path:
+                with open(path, "w", newline="", encoding="utf-8") as f:
+                    writer = csv.DictWriter(f, fieldnames=list(recs[0].keys()))
+                    writer.writeheader()
+                    writer.writerows(recs)
+                messagebox.showinfo("Exported", "CSV file saved.")
+
+        tk.Button(bar, text="Clear All", bg="#880e4f", fg="#ffffff", font=("Arial", 9, "bold"), command=on_clear).pack(side="right", padx=4)
+        tk.Button(bar, text="Delete Selected", bg="#c62828", fg="#ffffff", font=("Arial", 9, "bold"), command=on_delete).pack(side="right", padx=4)
+        tk.Button(bar, text="Export CSV", bg="#2e7d32", fg="#ffffff", font=("Arial", 9, "bold"), command=on_export).pack(side="right", padx=4)
+        refresh_list()
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = GreenPulseApp(root)
+    root.mainloop()
